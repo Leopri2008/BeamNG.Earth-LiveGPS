@@ -52,7 +52,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from xml.sax.saxutils import escape
 
-VERSION = "2.0"
+VERSION = "2.1"
 
 LISTEN_PORT = 47614       # the game connects here (-bngeport 47614)
 SERVER_PORT = 47613       # the BeamNG.Earth server listens here (default)
@@ -106,7 +106,6 @@ RESUME_JOIN_M = 30.0       # after a gap, continue the same route segment if the
 POINT_MIN_M = 5.0          # route resolution
 SAVE_EVERY_S = 5.0
 TRIP_MIN_M = 100.0         # a drive shorter than this is not worth an entry in the trip list
-TRIP_IDLE_S = 1800.0       # no poses for 30 min: the next drive is a new trip
 FOG_Z = 20                 # fog grid = Web Mercator tiles at zoom 20 (~25 m squares in Europe)
 FOG_N = 1 << FOG_Z
 FOG_MAX_EDIT = 50000       # cells per edit request
@@ -625,6 +624,7 @@ def full_summary():
     info["place"] = geo.current if geo else None
     info["home"] = home
     info["nav"] = nav_enabled
+    info["overpass"] = settings_text.get("overpass") or ""
     if update_info:
         info["update"] = update_info
     return info
@@ -780,6 +780,11 @@ settings = {"imperial": False}
 settings_text = {}
 
 
+def _overpass_ok(u):
+    """A map-data server address the user may choose: https, or plain http only on this PC; never a LAN address."""
+    return (isinstance(u, str) and len(u) <= 200 and re.fullmatch(r"https://[A-Za-z0-9.-]+(:\d{2,5})?/[A-Za-z0-9._/-]*|http://(127\.0\.0\.1|localhost)(:\d{2,5})?/[A-Za-z0-9._/-]*", u) is not None)
+
+
 def load_settings():
     try:
         with open(settings_file(), encoding="utf-8") as f:
@@ -787,6 +792,8 @@ def load_settings():
         for k in settings:
             if isinstance(j.get(k), bool):
                 settings[k] = j[k]
+        if _overpass_ok(j.get("overpass")):
+            settings_text["overpass"] = j["overpass"]
     except (OSError, ValueError, AttributeError):
         pass
 
@@ -1118,10 +1125,44 @@ OVERPASS_MIRRORS = ["https://overpass.private.coffee/api/interpreter", "https://
 _op_bad = {}      # server -> skipped until this time (it was busy or unreachable)
 
 
+_wx_cache = {}
+
+
+def weather(lat, lon):
+    """Current weather and the next 3 days by hour (Open-Meteo, free, no key). One request per 0.1 degree and 10 minutes."""
+    key = (round(lat, 1), round(lon, 1))
+    got = _wx_cache.get(key)
+    if got and time.time() - got[0] < 600:
+        return got[1]
+    url = ("https://api.open-meteo.com/v1/forecast?" + urllib.parse.urlencode({
+        "latitude": f"{key[0]:.1f}", "longitude": f"{key[1]:.1f}", "timezone": "auto", "forecast_days": "3", "wind_speed_unit": "kmh",
+        "current": "temperature_2m,apparent_temperature,weather_code,wind_speed_10m,is_day",
+        "hourly": "temperature_2m,weather_code,precipitation_probability"}))
+    try:
+        j = _get_json(url, 12)
+        c, h = j["current"], j["hourly"]
+        out = {"cur": {"t": float(c["temperature_2m"]), "feels": float(c["apparent_temperature"]), "code": int(c["weather_code"]),
+                       "wind": float(c["wind_speed_10m"]), "day": bool(c.get("is_day", 1))},
+               "offset": int(j.get("utc_offset_seconds", 0)),
+               "hours": [{"time": str(a)[:16], "t": b, "code": d, "pop": e} for a, b, d, e in
+                         zip(h["time"], h["temperature_2m"], h["weather_code"], h["precipitation_probability"])][:72]}
+    except (KeyError, TypeError, ValueError, IndexError):
+        raise ServiceError("the weather service answered in an unexpected way")
+    except ServiceError:
+        raise
+    except Exception:
+        if got:
+            return got[1]
+        raise ServiceError("the weather service (Open-Meteo) is not reachable right now")
+    _wx_cache[key] = (time.time(), out)
+    return out
+
+
 def overpass(query, budget=28.0):
     """Asks one public Overpass server after the other (the main one is often overloaded); gives up after `budget` seconds."""
     t0 = time.time()
-    urls = [OVERPASS_URL] + [u for u in OVERPASS_MIRRORS if u != OVERPASS_URL]
+    main_url = settings_text.get("overpass") or OVERPASS_URL      # the server chosen in the map settings comes first
+    urls = [main_url] + [u for u in OVERPASS_MIRRORS + [OVERPASS_URL] if u != main_url]
     urls = [u for u in urls if _op_bad.get(u, 0) < t0] or urls
     for u in urls:
         left = budget - (time.time() - t0)
@@ -1861,6 +1902,17 @@ class Http(BaseHTTPRequestHandler):
                 self._json(200, fuel_prices(_num(q["lat"], -90, 90), _num(q["lon"], -180, 180), _num(q.get("r", "12"), 1, 30)))
             except (ValueError, TypeError, KeyError):
                 self._json(400, {"error": "Bad request"})
+        elif path == "/weather":
+            q = {k: urllib.parse.unquote_plus(v) for k, v in self._q().items()}
+            if not nav_enabled:
+                self._json(403, {"error": "Weather is switched off (--no-nav)"})
+                return
+            try:
+                self._json(200, weather(_num(q["lat"], -90, 90), _num(q["lon"], -180, 180)))
+            except (ValueError, TypeError, KeyError):
+                self._json(400, {"error": "Bad request"})
+            except ServiceError as e:
+                self._json(502, {"error": str(e)})
         elif path == "/place":
             q = {k: urllib.parse.unquote_plus(v) for k, v in self._q().items()}
             if not nav_enabled:
@@ -1950,6 +2002,22 @@ class Http(BaseHTTPRequestHandler):
                 return
             ok = rec.delete_trip(tid)
             self._send(200 if ok else 404, "application/json", json.dumps({"ok": ok}).encode())
+        elif path == "/overpass":
+            try:
+                body = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length", "0")), 2_000)))
+                u = str(body.get("url", "")).strip()
+                if u and not _overpass_ok(u):
+                    raise ValueError("url")
+            except (ValueError, TypeError, AttributeError):
+                self._send(400, "text/plain", b"Bad request")
+                return
+            if u:
+                settings_text["overpass"] = u
+            else:
+                settings_text.pop("overpass", None)
+            _op_bad.clear()
+            save_settings()
+            self._send(200, "application/json", json.dumps({"overpass": u or OVERPASS_URL}).encode())
         elif path == "/fog/reset":
             fog.reset()
             print("\n  Fog of the world reset.", flush=True)
@@ -2277,6 +2345,9 @@ body.obs #updPill, body.obs #fogBar { display: none !important; }
   max-width: min(380px, calc(100vw - var(--edge-l) - var(--edge-r) - var(--ctl) - 2 * var(--gap)));
   display: flex; align-items: center; gap: 10px; padding: 8px 15px 8px 11px; border-radius: 14px;
 }
+#wx { position: absolute; z-index: 3; left: var(--edge-l); top: calc(var(--edge-t) + 46px); padding: 6px 13px; border-radius: 14px; font-size: 13.5px; font-weight: 600; white-space: nowrap; cursor: pointer; }
+#place:not(.hidden) ~ #wx { top: calc(var(--edge-t) + 46px + 54px); }
+.obs #wx { display: none; }
 #place svg { width: 21px; height: 21px; flex: none; color: var(--accent); }
 #place div { min-width: 0; }
 #placeRoad, #placeArea { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -2417,6 +2488,8 @@ body.navopen #place { display: none !important; }
   <div><div id="placeRoad"></div><div id="placeArea" class="hidden"></div></div>
 </div>
 
+<div id="wx" class="glass hidden" title="Weather at the car (tap to hide for now)"></div>
+
 <div id="navBar" class="glass hidden">
   <div class="nb-main"><div id="nbIcon">↑</div><div class="nb-txt"><b id="nbDist"></b><span id="nbText"></span></div></div>
   <div class="nb-sum"><span id="nbSum"></span>
@@ -2514,6 +2587,24 @@ body.navopen #place { display: none !important; }
     </div>
   </div>
 
+  <div class="sec"><h3>Map data server</h3>
+    <p class="note">Search along the route and place details use an OpenStreetMap "Overpass" server, which is often busy. Pick one here; if it is down, choose another. Automatic tries several and skips the busy ones.</p>
+    <div class="btns"><select id="opSel" style="flex:1;min-width:0;padding:8px;border-radius:8px;border:1px solid var(--line);background:transparent;color:inherit;font:inherit"></select></div>
+    <div class="btns hidden" id="opCustom"><input id="opUrl" type="url" placeholder="https://your-server/api/interpreter" autocomplete="off" spellcheck="false" style="flex:1;min-width:0;padding:8px;border-radius:8px;border:1px solid var(--line);background:transparent;color:inherit;font:inherit">
+      <button class="btn" id="opSave" type="button">Save</button></div>
+    <p class="note" id="opMsg"></p>
+  </div>
+
+  <div class="sec"><h3>Weather &amp; photo</h3>
+    <p class="note">Weather at the car and at your destination (free service Open-Meteo, no account; it receives the rounded coordinates). Photo mode saves the map with your route and trip stats as a picture to share.</p>
+    <div class="btns"><button class="btn" id="wxToggle" type="button">Weather: on</button><button class="btn" id="btnPhoto" type="button">Take photo (P)</button></div>
+  </div>
+
+  <div class="sec"><h3>Support</h3>
+    <p class="note">This tool is free. If you like it, you can support its creator (not BeamNG.Earth). Everything works without a donation.</p>
+    <div class="btns"><a class="btn" href="https://ko-fi.com/Q0D12ADPNC" target="_blank" rel="noopener noreferrer">Support on Ko-fi</a></div>
+  </div>
+
   <div class="sec"><h3>Trip &amp; route</h3>
     <div class="odo-box"><span>Total driven with Live GPS</span><b id="odoBig">0 km</b>
       <small>Only real driving counts: teleports and glitches are never added.</small></div>
@@ -2523,7 +2614,7 @@ body.navopen #place { display: none !important; }
       <a class="btn" id="expKml" href="/export.kml" download>Export KML</a>
       <button class="btn" id="btnReset2">Start new trip</button>
     </div>
-    <p class="note">Every drive is saved by the script on your PC as its own trip (also while this page is closed). A new trip starts when you tap Start new trip, after a restart of the script, or after 30 minutes without driving. Finished trips are never overwritten: see them, show them on the map or delete them with the trips button. GPX works in most GPS apps and Strava-like tools, KML opens in Google Earth.</p>
+    <p class="note">Every drive is saved by the script on your PC as its own trip (also while this page is closed). A trip lasts until you tap Start new trip: it keeps running across restarts and pauses. Finished trips are never overwritten: see them, show them on the map or delete them with the trips button. GPX works in most GPS apps and Strava-like tools, KML opens in Google Earth.</p>
   </div>
 
   <div class="sec"><h3>Fog of the world</h3>
@@ -2574,6 +2665,7 @@ body.navopen #place { display: none !important; }
     <form id="navForm"><input id="navQ" type="search" placeholder="Search a place, address or e.g. gas station" autocomplete="off" enterkeyhint="search" aria-label="Search"><button class="btn go" type="submit">Search</button></form>
     <div class="pbar hidden" id="navScope"><button type="button" data-sc="along">Along route</button><button type="button" data-sc="near">Nearby</button></div>
     <div class="chips" id="navChips"></div>
+    <div id="favList"></div>
     <div id="navResults"></div>
   </div>
   <div id="navPlaceView" class="hidden"></div>
@@ -2613,6 +2705,7 @@ body.navopen #place { display: none !important; }
     { id: "liberty", name: "Liberty", url: "https://tiles.openfreemap.org/styles/liberty", dark: false, sw: "linear-gradient(135deg,#f2efe9,#cfe3c4 55%,#a6cbe6)" },
     { id: "bright", name: "Bright", url: "https://tiles.openfreemap.org/styles/bright", dark: false, sw: "linear-gradient(135deg,#f8f4f0,#f6d38b 55%,#9ec9f0)" },
     { id: "positron", name: "Positron", url: "https://tiles.openfreemap.org/styles/positron", dark: false, sw: "linear-gradient(135deg,#fafafa,#e6e6e6 55%,#cfd8dc)" },
+    { id: "satellite", name: "Satellite", url: "https://tiles.openfreemap.org/styles/liberty", dark: false, sat: true, sw: "linear-gradient(135deg,#2f4a2a,#7b6a4a 45%,#1f4a63)" },
     { id: "fiord", name: "Fiord", url: "https://tiles.openfreemap.org/styles/fiord", dark: true, sw: "linear-gradient(135deg,#45516e,#5e6f8f 55%,#2b3346)" },
   ];
   const CAMS = ["north", "heading", "chase"];
@@ -2896,6 +2989,7 @@ body.navopen #place { display: none !important; }
     if (j.fog) onFogInfo(j.fog);
     if (j.update) showUpdate(j.update);
     if (j.place !== undefined) { lastPlace = j.place; showPlace(lastPlace); }
+    if (j.overpass !== undefined && !$("opSel").dataset.set) { $("opSel").dataset.set = "1"; opShow(j.overpass); }
     if (j.home !== undefined) onHome(j.home);
   }
 
@@ -3097,7 +3191,17 @@ body.navopen #place { display: none !important; }
     return Object.keys(src).find(k => src[k].type === "vector");
   }
   let nativeBuildingLayers = [];
+  const SAT_SRC = "bne-sat", SAT_LYR = "bne-sat-layer";
+  function addSatellite() {   // satellite photos under the style's roads, names and buildings (the map data stays the vector one, so search and symbols keep working)
+    if (!styleOf(S.style).sat || map.getLayer(SAT_LYR)) return;
+    const layers = (map.getStyle() && map.getStyle().layers) || [];
+    for (const l of layers) if (l.type === "fill" || l.type === "background" || (l.type === "line" && /path|pedestrian|footway|track|rail|transit|boundary|cliff|aeroway|pier/i.test(l.id))) { try { map.setLayoutProperty(l.id, "visibility", "none"); } catch (e) {} }
+    if (!map.getSource(SAT_SRC)) map.addSource(SAT_SRC, { type: "raster", tileSize: 256, maxzoom: 19, attribution: "Imagery © Esri, Maxar, Earthstar Geographics",
+      tiles: ["https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"] });
+    map.addLayer({ id: SAT_LYR, type: "raster", source: SAT_SRC, paint: { "raster-fade-duration": 0 } }, layers.length ? layers[0].id : undefined);
+  }
   function addOverlays() {
+    addSatellite();
     if (S.style === "dark") tintDarkStyle(vectorSourceId());
     const before = overlayBeforeId();
     const dark = styleOf(S.style).dark;
@@ -3111,7 +3215,7 @@ body.navopen #place { display: none !important; }
         id: LYR_BLD, type: "fill-extrusion", source: vsrc, "source-layer": "building", minzoom: 14,
         paint: {
           "fill-extrusion-color": dark ? BLD_DARK : BLD_LIGHT,
-          "fill-extrusion-opacity": 1,
+          "fill-extrusion-opacity": styleOf(S.style).sat ? 0.35 : 1,
           "fill-extrusion-height": ["interpolate", ["linear"], ["zoom"], 14, 0, 15.5, ["coalesce", ["get", "render_height"], 8]],
           "fill-extrusion-base": ["interpolate", ["linear"], ["zoom"], 14, 0, 15.5, ["coalesce", ["get", "render_min_height"], 0]],
         },
@@ -3122,7 +3226,7 @@ body.navopen #place { display: none !important; }
     // the style's own extrusion layers: make them solid (translucent walls look inside-out) and neutral in dark styles
     for (const id of nativeBuildingLayers) {
       try {
-        map.setPaintProperty(id, "fill-extrusion-opacity", 1);
+        map.setPaintProperty(id, "fill-extrusion-opacity", styleOf(S.style).sat ? 0.35 : 1);
         if (dark) map.setPaintProperty(id, "fill-extrusion-color", BLD_DARK);
         map.setPaintProperty(id, "fill-extrusion-vertical-gradient", false);
       } catch (e) {}
@@ -3998,8 +4102,31 @@ body.navopen #place { display: none !important; }
     for (const p of nav.route.ll) b.extend(p);
     goFree(); fitTo(b, navPad(), 800);
   }
+  // ---- saved places: kept in this browser, shown under the search field while nothing else is listed
+  const favKey = h => h.lat.toFixed(4) + "," + h.lon.toFixed(4);
+  const isFav = h => (S.fav || []).some(f => favKey(f) === favKey(h));
+  function toggleFav(h) {
+    const list = (S.fav || []).slice(), i = list.findIndex(f => favKey(f) === favKey(h));
+    if (i >= 0) list.splice(i, 1);
+    else if (list.length < 60) list.unshift({ name: String(h.name || "Saved place").slice(0, 80), lat: h.lat, lon: h.lon, type: h.type || "", kind: h.kind || "", addr: String(h.addr || "").slice(0, 120) });
+    S.fav = list; save(); renderFavs();
+  }
+  function renderFavs() {
+    const box = $("favList"); if (!box) return; box.replaceChildren();
+    const list = S.fav || [];
+    if (!list.length || $("navResults").children.length || $("navQ").value.trim()) return;
+    box.append(mkEl("div", "nvhint", "Saved places"));
+    for (const f of list) {
+      const row = mkEl("div", "stoprow"), r = hitRow(Object.assign({}, f), () => showPlaceView(Object.assign({}, f)));
+      r.style.flex = "1"; r.style.minWidth = "0";
+      const x = mkEl("button", null, "✕"); x.type = "button"; x.title = "Remove from saved places"; x.onclick = () => toggleFav(f);
+      row.append(r, x); box.append(row);
+    }
+  }
+  new MutationObserver(renderFavs).observe($("navResults"), { childList: true });
+  $("navQ").addEventListener("input", renderFavs);
   function setNavView(v) {
-    nav.view = v;
+    nav.view = v; if (v === "search") renderFavs();
     $("navSearchView").classList.toggle("hidden", v !== "search");
     $("navPlaceView").classList.toggle("hidden", v !== "place");
     $("navPlanView").classList.toggle("hidden", v !== "plan");
@@ -4316,6 +4443,7 @@ body.navopen #place { display: none !important; }
     if (nav.stops.length && (nav.mode === "plan" || nav.mode === "drive")) {
       row.append(mkBtn("Add as stop", "go nvbtn", () => { addStop(h); }), mkBtn("Make destination", "", () => { nav.stops = [h]; nav.nextStop = 0; if (nav.mode === "drive") closeNav(); replan(nav.mode !== "drive"); }));
     } else row.append(mkBtn("Route here", "go nvbtn", () => { nav.stops = [h]; nav.nextStop = 0; nav.mode = "plan"; replan(true); }));
+    row.append(mkBtn(isFav(h) ? "★ Saved" : "☆ Save", "", function () { toggleFav(h); this.textContent = isFav(h) ? "★ Saved" : "☆ Save"; }));
     row.append(mkBtn("Back", "", () => setNavView(nav.stops.length && nav.route ? "plan" : "search")));
     box.append(row);
     const det = mkEl("div"); det.id = "placeDet"; box.append(det);
@@ -4386,7 +4514,8 @@ body.navopen #place { display: none !important; }
     const box = $("navPlanView"); box.replaceChildren();
     const r = nav.route;
     if (nav.busy && !r) { box.append(mkEl("div", "tempty", "Calculating the route…")); return; }
-    if (r) { const sm = mkEl("div", "nvsum", `${fmtMin(r.time_s)}`); sm.append(mkEl("small", null, `${distOut(r.dist_m)} · arrive ${fmtClock(Date.now() + r.time_s * 1000)}`)); box.append(sm); }
+    if (r) { const sm = mkEl("div", "nvsum", `${fmtMin(r.time_s)}`); sm.append(mkEl("small", null, `${distOut(r.dist_m)} · arrive ${fmtClock(Date.now() + r.time_s * 1000)}`)); box.append(sm);
+      const dst = nav.stops[nav.stops.length - 1]; if (dst && S.weather !== false) destWeather(box, dst, r.time_s); }
     nav.stops.forEach((p, i) => {
       const last = i === nav.stops.length - 1, row = mkEl("div", "stoprow");
       row.append(mkEl("div", "sn" + (last ? " end" : ""), last ? "⚑" : String(i + 1)), mkEl("div", "st", p.name));
@@ -4483,8 +4612,80 @@ body.navopen #place { display: none !important; }
   })();
 
   // keyboard
+  // ---------------------------------------------------------------- weather
+  const WMO = c => c === 0 ? ["☀️", "Clear"] : c <= 2 ? ["⛅", "Partly cloudy"] : c === 3 ? ["☁️", "Overcast"] : c <= 48 ? ["🌫️", "Fog"] : c <= 57 ? ["🌦️", "Drizzle"] : c <= 67 ? ["🌧️", "Rain"] : c <= 77 ? ["🌨️", "Snow"] : c <= 82 ? ["🌧️", "Showers"] : c <= 86 ? ["🌨️", "Snow showers"] : ["⛈️", "Thunderstorm"];
+  const tempOut = c => imperial() ? Math.round(c * 9 / 5 + 32) + "°F" : Math.round(c) + "°C";
+  const windOut = k => imperial() ? Math.round(k / 1.609) + " mph" : Math.round(k) + " km/h";
+  const wx = { at: 0, lat: 0, lon: 0, busy: false };
+  async function updateWeather(force) {
+    const el = $("wx"), p = carPos();
+    if (S.weather === false || OBS || !p || wx.busy) { if (S.weather === false) el.classList.add("hidden"); return; }
+    const moved = dist([wx.lon, wx.lat], [p.lon, p.lat]) > 8000;
+    if (!force && !moved && Date.now() - wx.at < 600000) return;
+    wx.busy = true; wx.at = Date.now(); wx.lat = p.lat; wx.lon = p.lon;
+    try {
+      const j = await api(`/weather?lat=${p.lat.toFixed(3)}&lon=${p.lon.toFixed(3)}`, null, 15000), [ic, nm] = WMO(j.cur.code);
+      el.textContent = `${ic} ${tempOut(j.cur.t)} · ${nm} · wind ${windOut(j.cur.wind)}`; el.classList.remove("hidden");
+    } catch (e) { wx.at = Date.now() - 540000; el.classList.add("hidden"); }   // try again in a minute
+    wx.busy = false;
+  }
+  $("wx").onclick = () => $("wx").classList.add("hidden");
+  setInterval(() => updateWeather(false), 20000);
+  setTimeout(() => updateWeather(true), 4000);
+  $("wxToggle").onclick = () => { S.weather = S.weather === false; save(); $("wxToggle").textContent = "Weather: " + (S.weather === false ? "off" : "on"); updateWeather(true); };
+  $("wxToggle").textContent = "Weather: " + (S.weather === false ? "off" : "on");
+  async function destWeather(box, stop, secs) {   // forecast for the hour you arrive, shown in the route summary
+    const el = mkEl("div", "nvhint", "Weather at the destination…"); box.append(el);
+    try {
+      const j = await api(`/weather?lat=${stop.lat.toFixed(3)}&lon=${stop.lon.toFixed(3)}`, null, 15000);
+      const local = new Date(Date.now() + secs * 1000 + j.offset * 1000).toISOString().slice(0, 13), h = j.hours.find(x => x.time.slice(0, 13) === local) || j.hours[0], [ic, nm] = WMO(h.code);
+      el.textContent = `${ic} At arrival: ${tempOut(h.t)}, ${nm}` + (h.pop != null ? `, ${h.pop}% chance of rain` : "");
+    } catch (e) { el.remove(); }
+  }
+  // ---------------------------------------------------------------- photo mode
+  function takePhoto() {
+    map.once("render", () => {
+      try {
+        const c = map.getCanvas(), W = c.width, H = c.height, k = W / c.clientWidth, o = document.createElement("canvas"); o.width = W; o.height = H;
+        const g = o.getContext("2d"); g.drawImage(c, 0, 0);
+        const p = carPos(); if (p) { const q = map.project([p.lon, p.lat]); g.fillStyle = "#ff7a1a"; g.strokeStyle = "#fff"; g.lineWidth = 3 * k; g.beginPath(); g.arc(q.x * k, q.y * k, 8 * k, 0, 7); g.fill(); g.stroke(); }
+        const bh = Math.round(Math.max(86, H * 0.16)), u = bh / 86;
+        g.fillStyle = "rgba(15,18,24,.82)"; g.fillRect(0, H - bh, W, bh);
+        g.fillStyle = "#fff"; g.font = `700 ${Math.round(24 * u)}px system-ui, sans-serif`; g.textBaseline = "alphabetic";
+        const where = [$("placeRoad").textContent, $("placeArea").textContent].filter(Boolean).join(" · ");
+        g.fillText(where || "BeamNG.Earth Live GPS", 22 * u, H - bh + 34 * u);
+        g.font = `500 ${Math.round(17 * u)}px system-ui, sans-serif`; g.fillStyle = "#cfd6df";
+        g.fillText(`${$("stDist").textContent}   ·   ${$("stTime").textContent}   ·   avg ${$("stAvg").textContent}   ·   max ${$("stMax").textContent}`, 22 * u, H - bh + 64 * u);
+        g.textAlign = "right"; g.font = `500 ${Math.round(13 * u)}px system-ui, sans-serif`; g.fillStyle = "#9aa4b1";
+        g.fillText(new Date().toLocaleDateString() + "  ·  BeamNG.Earth Live GPS", W - 18 * u, H - bh + 30 * u);
+        g.fillText("© OpenStreetMap contributors, OpenFreeMap" + (styleOf(S.style).sat ? ", Esri" : ""), W - 18 * u, H - 14 * u);
+        o.toBlob(async blob => {
+          if (!blob) { toast("Photo failed"); return; }
+          const f = new File([blob], "beamng-earth-" + new Date().toISOString().slice(0, 16).replace(/[-:T]/g, "") + ".png", { type: "image/png" });
+          try { if (navigator.canShare && navigator.canShare({ files: [f] })) { await navigator.share({ files: [f] }); return; } } catch (e) { if (e && e.name === "AbortError") return; }
+          const a = document.createElement("a"); a.href = URL.createObjectURL(f); a.download = f.name; document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 4000); toast("Photo saved");
+        }, "image/png");
+      } catch (e) { toast("Photo failed"); }
+    });
+    map.triggerRepaint();
+  }
+  $("btnPhoto").onclick = takePhoto;
+  const OP_LIST = [["", "Automatic (recommended)"], ["https://overpass-api.de/api/interpreter", "overpass-api.de (main)"], ["https://overpass.private.coffee/api/interpreter", "private.coffee"], ["https://ovp.dresel.systems/api/interpreter", "dresel.systems"], ["https://overpass.kumi.systems/api/interpreter", "kumi.systems"]];
+  $("opSel").innerHTML = OP_LIST.map(o => `<option value="${o[0]}">${o[1]}</option>`).join("") + '<option value="__c">Custom…</option>';
+  function opShow(u) { const known = OP_LIST.some(o => o[0] === u); $("opSel").value = known ? u : "__c"; $("opCustom").classList.toggle("hidden", known); if (!known) $("opUrl").value = u; }
+  async function opPost(u) {
+    const msg = $("opMsg");
+    try {
+      const r = await fetch("/overpass", { method: "POST", body: JSON.stringify({ url: u }) });
+      msg.textContent = r.ok ? (u ? "Saved. The next search uses this server first." : "Automatic server choice.") : "This address is not allowed: it must start with https:// and end in /interpreter.";
+    } catch (e) { msg.textContent = "PC script not reachable."; }
+  }
+  $("opSel").onchange = () => { const v = $("opSel").value; $("opCustom").classList.toggle("hidden", v !== "__c"); if (v !== "__c") opPost(v); };
+  $("opSave").onclick = () => opPost($("opUrl").value.trim());
   window.addEventListener("keydown", e => {
-    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
+    const ae = document.activeElement, typing = e.target && e.target.closest && e.target.closest("input, textarea, select, [contenteditable]") || ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName) || ae && ae.isContentEditable;
+    if (typing) { if (e.key === "Escape") { ae.blur(); closeSheet(); } return; }   // typing in the search: letters are letters, not shortcuts
     const k = e.key.toLowerCase();
     if (k === "c") $("btnCam").click();
     else if (k === "b") $("btn3d").click();
@@ -4493,6 +4694,7 @@ body.navopen #place { display: none !important; }
     else if (k === "f" && canFull) toggleFull();
     else if (k === "u") $("spdBox").click();
     else if (k === "t") $("btnTrips").click();
+    else if (k === "p") takePhoto();
     else if (k === "/" && !/INPUT|TEXTAREA/.test(document.activeElement.tagName)) { e.preventDefault(); openNav(); }
     else if (k === "escape") closeSheet();
   });
